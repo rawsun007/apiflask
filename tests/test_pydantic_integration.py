@@ -1,3 +1,4 @@
+import typing as t
 from enum import Enum
 
 import openapi_spec_validator as osv
@@ -690,3 +691,63 @@ class TestPydanticIntegration:
             assert sorted(set(refs) - defined) == []
             assert 'PetQuery.PetCategory' in spec['components']['schemas']
             assert 'PetIn.PetCategory' in spec['components']['schemas']
+
+
+class PetCategory(str, Enum):
+    DOG = 'dog'
+    CAT = 'cat'
+
+
+class PetDetailModel(BaseModel):
+    name: str
+    age: int | None = None
+    category: PetCategory | None = None
+    kind: t.Literal['pet'] = 'pet'
+    weight: float = Field(1.0, gt=0, lt=100, examples=[2.5])
+    size: tuple[int, int] = (1, 1)
+    tags: list[str | None] = []
+
+
+@pytest.mark.parametrize('openapi_version', ['3.0.3', '3.1.0'])
+def test_pydantic_schema_matches_openapi_version(openapi_version):
+    app = APIFlask(__name__)
+    app.config['OPENAPI_VERSION'] = openapi_version
+
+    @app.get('/pets')
+    @app.input(PetDetailModel, location='query')
+    def list_pets(query_data):
+        return {}
+
+    @app.post('/pets')
+    @app.input(PetDetailModel)
+    @app.output(PetDetailModel)
+    def create_pet(json_data):
+        return json_data
+
+    with app.test_client() as client:
+        rv = client.get('/openapi.json')
+        assert rv.status_code == 200
+        osv.validate(rv.json)
+
+    properties = rv.json['components']['schemas']['PetDetailModel']['properties']
+    if openapi_version == '3.0.3':
+        assert properties['age']['type'] == 'integer'
+        assert properties['age']['nullable'] is True
+        assert properties['category']['allOf'] == [
+            {'$ref': '#/components/schemas/PetDetailModel.PetCategory'}
+        ]
+        assert properties['category']['nullable'] is True
+        assert properties['kind']['enum'] == ['pet']
+        assert properties['weight']['minimum'] == 0
+        assert properties['weight']['exclusiveMinimum'] is True
+        assert properties['weight']['maximum'] == 100
+        assert properties['weight']['exclusiveMaximum'] is True
+        assert properties['weight']['example'] == 2.5
+        assert properties['size']['items'] == {'type': 'integer'}
+        assert properties['tags']['items'] == {'type': 'string', 'nullable': True}
+    else:
+        assert {'type': 'null'} in properties['age']['anyOf']
+        assert properties['kind']['const'] == 'pet'
+        assert properties['weight']['exclusiveMinimum'] == 0
+        assert properties['weight']['examples'] == [2.5]
+        assert 'prefixItems' in properties['size']

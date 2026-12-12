@@ -55,6 +55,76 @@ def _format_pydantic_errors(errors: list[ErrorDetails]) -> dict[str, list[str]]:
     return formatted_errors
 
 
+def _to_openapi_30(schema: t.Any) -> t.Any:
+    """Rewrite the JSON Schema 2020-12 keywords that Pydantic emits into
+    their OpenAPI 3.0 Schema Object equivalents.
+
+    `{'type': 'null'}` branches become `nullable: true`, `const` becomes a
+    one-item `enum`, numeric `exclusiveMinimum`/`exclusiveMaximum` become
+    `minimum`/`maximum` with the boolean form, `examples` becomes
+    `example`, and `prefixItems` becomes `items`.
+    """
+    if not isinstance(schema, dict):
+        return schema
+
+    result = dict(schema)
+
+    for key in ('properties', '$defs', 'patternProperties'):
+        if isinstance(result.get(key), dict):
+            result[key] = {name: _to_openapi_30(sub) for name, sub in result[key].items()}
+    for key in ('items', 'additionalProperties', 'not'):
+        if isinstance(result.get(key), dict):
+            result[key] = _to_openapi_30(result[key])
+    for key in ('anyOf', 'oneOf', 'allOf', 'prefixItems'):
+        if isinstance(result.get(key), list):
+            result[key] = [_to_openapi_30(sub) for sub in result[key]]
+
+    for key in ('anyOf', 'oneOf'):
+        if key not in result:
+            continue
+        branches = [sub for sub in result[key] if sub != {'type': 'null'}]
+        if len(branches) == len(result[key]):
+            continue
+        result['nullable'] = True
+        if len(branches) > 1:
+            result[key] = branches
+            continue
+        del result[key]
+        if len(branches) == 1:
+            branch = branches[0]
+            if '$ref' in branch:
+                # Keywords next to a $ref are ignored in OpenAPI 3.0
+                result['allOf'] = [branch]
+            else:
+                for name, value in branch.items():
+                    result.setdefault(name, value)
+
+    if 'const' in result:
+        result['enum'] = [result.pop('const')]
+
+    for exclusive, inclusive in (
+        ('exclusiveMinimum', 'minimum'),
+        ('exclusiveMaximum', 'maximum'),
+    ):
+        bound = result.get(exclusive)
+        if bound is not None and not isinstance(bound, bool):
+            result[inclusive] = bound
+            result[exclusive] = True
+
+    if 'examples' in result:
+        examples = result.pop('examples')
+        if isinstance(examples, list) and examples and 'example' not in result:
+            result['example'] = examples[0]
+
+    if 'prefixItems' in result:
+        prefix_items = result.pop('prefixItems')
+        unique_items = [item for i, item in enumerate(prefix_items) if item not in prefix_items[:i]]
+        if 'items' not in result and unique_items:
+            result['items'] = unique_items[0] if len(unique_items) == 1 else {'anyOf': unique_items}
+
+    return result
+
+
 class PydanticAdapter(SchemaAdapter):
     """Schema adapter for Pydantic models."""
 
@@ -244,6 +314,14 @@ class PydanticAdapter(SchemaAdapter):
         Uses Pydantic's ref_template to generate OpenAPI-compliant $ref paths.
         Nested models in $defs should be extracted and registered separately
         at the components/schemas level.
+
+        Pydantic generates JSON Schema 2020-12, which OpenAPI 3.1 uses. When
+        the `openapi_version` keyword argument is a 3.0 version, the schema
+        is converted to the OpenAPI 3.0 Schema Object.
+
+        *Version changed: 3.2.0*
+
+        - Convert the schema for OpenAPI 3.0 when `openapi_version` is 3.0.
         """
         try:
             # Generate schema name for use in ref_template
@@ -257,6 +335,8 @@ class PydanticAdapter(SchemaAdapter):
             schema = self.model_class.model_json_schema(
                 ref_template=ref_template, mode=kwargs.get('mode', 'validation')
             )
+            if str(kwargs.get('openapi_version', '')).startswith('3.0'):
+                schema = _to_openapi_30(schema)
 
             # Note: The $defs should be extracted and registered separately
             # in components/schemas. The caller (app.py) should handle this.
